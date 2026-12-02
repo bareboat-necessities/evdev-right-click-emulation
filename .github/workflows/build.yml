@@ -2,134 +2,149 @@ name: build
 
 on:
   push:
-    branches: ["**"]
-    tags: ["v*"]
+    branches: [hold-right-click]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  linux:
-    name: debian trixie (${{ matrix.name }})
-    defaults:
-      run:
-        shell: bash
+  debian:
+    name: Debian ${{ matrix.suite }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: amd64
-            runs_on: ubuntu-latest
-          - name: arm64
-            runs_on: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runs_on }}
-    container:
-      image: debian:trixie
+          - { suite: bookworm, arch: amd64, runner: ubuntu-24.04, platform: linux/amd64 }
+          - { suite: bookworm, arch: arm64, runner: ubuntu-24.04-arm, platform: linux/arm64 }
+          - { suite: bookworm, arch: armhf, runner: ubuntu-24.04, platform: linux/arm/v7 }
+          - { suite: trixie, arch: amd64, runner: ubuntu-24.04, platform: linux/amd64 }
+          - { suite: trixie, arch: arm64, runner: ubuntu-24.04-arm, platform: linux/arm64 }
+          - { suite: trixie, arch: armhf, runner: ubuntu-24.04, platform: linux/arm/v7 }
+    env:
+      DEBIAN_SUITE: ${{ matrix.suite }}
+      DEBIAN_ARCHITECTURE: ${{ matrix.arch }}
+      DEBIAN_PLATFORM: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install build dependencies
-        run: |
-          set -euo pipefail
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            build-essential fakeroot dpkg-dev devscripts debhelper \
-            libevdev-dev libinput-dev ca-certificates libdistro-info-perl
-
-      - name: Compute package version
-        run: |
-          set -euo pipefail
-          base_version="$(dpkg-parsechangelog -S Version)"
-          if [[ "${base_version}" == *-* ]]; then
-            base_upstream="${base_version%-*}"
-            base_revision="${base_version##*-}"
-          else
-            base_upstream="${base_version}"
-            base_revision="1"
-          fi
-
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            echo "ARTIFACT_TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
-            echo "DEB_VERSION=${GITHUB_REF_NAME#v}-1" >> "$GITHUB_ENV"
-          else
-            echo "ARTIFACT_TAG=sha-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
-            echo "DEB_VERSION=${base_upstream}+sha${GITHUB_SHA::7}-${base_revision}" >> "$GITHUB_ENV"
-          fi
-          echo "DEB_ARCH=$(dpkg --print-architecture)" >> "$GITHUB_ENV"
-
-      - name: Patch changelog version for CI artifact
-        run: |
-          set -euo pipefail
-          dch --distribution trixie --newversion "${DEB_VERSION}" \
-            "CI build ${ARTIFACT_TAG}" \
-            --maintmaint --controlmaint
-
-      - name: Build Debian package
-        run: |
-          set -euo pipefail
-          dpkg-buildpackage -us -uc -b
-
-      - name: Smoke test binary
-        run: |
-          set -euo pipefail
-          ./out/evdev-rce --help || true
-
-      - name: Collect package artifact
-        run: |
-          set -euo pipefail
-          mkdir -p artifacts
-          cp -v ../evdev-rce_${DEB_VERSION}_${DEB_ARCH}.deb artifacts/
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          name: linux-${{ matrix.name }}
-          path: artifacts/*.deb
+          persist-credentials: false
+      - name: Set up ARMv7 emulation
+        if: matrix.arch == 'armhf'
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+        with:
+          platforms: arm
+      - name: Build Debian packages
+        run: |
+          docker run --rm --platform "$DEBIAN_PLATFORM" -v "$PWD":/src -w /src \
+            -e DEBIAN_SUITE -e DEBIAN_ARCHITECTURE \
+            -e SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)" \
+            "debian:$DEBIAN_SUITE" bash ci/build-debian.sh
+      - name: Install and test packages in clean Debian
+        run: |
+          docker run --rm --platform "$DEBIAN_PLATFORM" -v "$PWD":/src:ro -w /src \
+            -e DEBIAN_SUITE -e DEBIAN_ARCHITECTURE \
+            "debian:$DEBIAN_SUITE" bash ci/test-debian.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.suite }}-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
 
-  publish:
-    name: publish APT flat repository
+  stage:
+    name: Validate full Debian release
+    needs: debian
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+      - run: |
+          python3 ci/debian_release.py stage artifacts release \
+            --package evdev-rce --package evdev-rce-src
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verified-debian-release
+          path: release/
+          if-no-files-found: error
+
+  release:
+    name: Publish verified Debian release
+    needs: stage
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: debian-release-${{ github.ref }}
+      cancel-in-progress: false
     steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          path: release-assets
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-debian-release
+          path: release
+      - run: python3 ci/debian_release.py publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
 
-      - name: Build flat APT repository (Packages/Release)
+  legacy-apt:
+    name: Update the upstream Trixie APT release
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: legacy-apt-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-debian-release
+          path: release
+      - name: Publish the Trixie runtime packages and index
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y dpkg-dev apt-utils
-
-          rm -rf apt-repo
-          mkdir -p apt-repo
-
-          cp -v release-assets/linux-amd64/*.deb apt-repo/
-          cp -v release-assets/linux-arm64/*.deb apt-repo/
-
-          pushd apt-repo >/dev/null
-          dpkg-scanpackages --multiversion . /dev/null > Packages
-          gzip -9c Packages > Packages.gz
-          apt-ftparchive release . > Release
-          popd >/dev/null
-
-      - name: Publish versioned release (tag v*)
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            release-assets/linux-amd64/*.deb
-            release-assets/linux-arm64/*.deb
-            apt-repo/*
-
-      - name: Publish/update stable APT release (tag "apt")
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: apt
-          name: APT repository (stable)
-          target_commitish: ${{ github.sha }}
-          files: |
-            apt-repo/*
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends apt-utils dpkg-dev
+          mkdir apt-repo
+          if gh release view apt --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            asset_names=$(gh release view apt --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+            if grep -q '^evdev-rce_.*\.deb$' <<<"$asset_names"; then
+              gh release download apt --repo "$GITHUB_REPOSITORY" --dir apt-repo --pattern 'evdev-rce_*.deb'
+            fi
+          else
+            gh release create apt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title 'APT repository (stable)' --notes 'Flat upstream APT index for Debian Trixie.' \
+              --draft --latest=false
+          fi
+          for package in release/evdev-rce_*+deb13u1+*.deb; do
+            destination="apt-repo/${package##*/}"
+            if [[ -e "$destination" ]]; then
+              cmp "$package" "$destination"
+            else
+              cp "$package" "$destination"
+              gh release upload apt "$destination" --repo "$GITHUB_REPOSITORY"
+            fi
+          done
+          (
+            cd apt-repo
+            dpkg-scanpackages --multiversion . /dev/null > Packages
+            gzip -n -9c Packages > Packages.gz
+            apt-ftparchive release . > ../Release
+          )
+          mv Release apt-repo/
+          gh release upload apt apt-repo/{Packages,Packages.gz,Release} --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit apt --repo "$GITHUB_REPOSITORY" --draft=false --latest=false

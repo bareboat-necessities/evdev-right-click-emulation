@@ -1,24 +1,23 @@
 name: cppcheck-action
-on: [push]
+
+on:
+  push:
+    branches: [hold-right-click]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   build:
     name: cppcheck
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v2
-          
-      - name: cppcheck
-        uses: deep5050/cppcheck-action@main
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          inconclusive: disable
-          max_ctu_depth: 3
-          enable: warning,performance
-          
-        
-      - name: publish report    
-        uses: mikeal/publish-to-github-action@master
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BRANCH_NAME: 'hold-right-click'
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends cppcheck libevdev-dev
+      - run: cppcheck --std=c11 --enable=warning,performance -I /usr/include/libevdev-1.0 input.c rce.c uinput.c
