@@ -69,12 +69,21 @@ LONG_CLICK_INTERVAL=500 LONG_CLICK_FUZZ=50 evdev-rce
 
 To customize those options.
 
-Install from GitHub APT repository
+Install Debian packages
 ---
 
-This repository's GitHub Actions `build.yml` workflow publishes a flat Debian APT repository to the GitHub release tag `apt` whenever a version tag (`v*`) is built.
+Versioned GitHub releases provide `evdev-rce` for Debian Bookworm and Trixie on
+`amd64`, `arm64`, and `armhf`. Each suite also has an `evdev-rce-src` package
+with the Debian source files in `/usr/src/evdev-rce/`. Use
+`debian-packages.json` to select the suite and architecture and check downloaded
+files against `SHA256SUMS`. [Upstream releases](https://github.com/bareboat-necessities/evdev-right-click-emulation/releases)
 
-To install from that repository:
+For signed APT installation, configure the EmbarcOS repository for your Debian
+suite, then run `sudo apt install evdev-rce`. [Debian APT setup](https://github.com/EmbarcOS/embarcos-repo-deb/blob/main/docs/debian-apt-setup.md)
+
+### Upstream Trixie APT repository
+
+The `apt` release provides an unsigned flat APT index for Debian Trixie.
 
 ```bash
 sudo mkdir -p /etc/apt/sources.list.d
@@ -86,7 +95,5 @@ sudo apt-get update
 sudo apt-get install evdev-rce
 ```
 
-Notes:
-
-- The repository is currently published as an unsigned flat repository, so the example uses `trusted=yes`.
-- Packages are published to the `apt` release tag and include the generated `Packages`, `Packages.gz`, and `Release` metadata files alongside `.deb` artifacts.
+The release contains the Trixie runtime packages alongside `Packages`,
+`Packages.gz`, and `Release`.

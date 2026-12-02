@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "url": "https://github.com/bareboat-necessities/evdev-right-click-emulation",
+  "release_tag": "v1.0.3",
+  "name": "Evdev Right Click Emulation",
+  "description": "Emulates a right click when a touchscreen press is held on Linux."
+}
