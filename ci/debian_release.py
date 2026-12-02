@@ -196,10 +196,15 @@ def publish(directory, notes=None):
     entry = release(repo, tag)
     if entry is None:
         release_notes = notes.read_text() if notes else "Debian Bookworm and Trixie packages for amd64, arm64 and armhf."
-        run("gh", "release", "create", tag, "--repo", repo, "--verify-tag", "--draft",
-            "--title", tag, "--notes", f"{release_notes.rstrip()}\n\n{marker}\n")
-        entry = release(repo, tag)
-    require(entry and not entry["prerelease"], f"Invalid release for {tag}")
+        # The release list can temporarily omit a draft just created by GitHub.
+        entry = json.loads(run(
+            "gh", "api", "--method", "POST", f"repos/{repo}/releases",
+            "--raw-field", f"tag_name={tag}", "--raw-field", f"target_commitish={remote_commit}",
+            "--raw-field", f"name={tag}", "--raw-field", f"body={release_notes.rstrip()}\n\n{marker}\n",
+            "--field", "draft=true", "--field", "prerelease=false",
+        ))
+        require(entry["draft"], f"GitHub did not create a draft for {tag}")
+    require(entry["tag_name"] == tag and not entry["prerelease"], f"Invalid release for {tag}")
     owned_draft = entry["draft"] and marker in (entry.get("body") or "").splitlines()
     current = assets(repo, entry["id"])
     require(current.keys() <= expected.keys(), "Unexpected existing release assets")
