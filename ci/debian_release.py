@@ -25,6 +25,10 @@ TAG = re.compile(r"v[0-9][a-zA-Z0-9.+-]{0,80}\Z")
 REPOSITORY = re.compile(r"[a-z0-9-]+/[a-z0-9_.-]+\Z")
 
 
+class AssetMismatch(ValueError):
+    """The server returned an asset with different bytes."""
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -151,8 +155,9 @@ def assets(repo, release_id):
 
 
 def verify_asset(repo, asset, path, expected_digest):
-    require(asset["state"] == "uploaded" and asset["size"] == path.stat().st_size,
-            f"Remote asset has an unexpected state or size: {path.name}")
+    require(asset["state"] == "uploaded", f"Remote asset has an unexpected state: {path.name}")
+    if asset["size"] != path.stat().st_size:
+        raise AssetMismatch(f"Remote asset has an unexpected size: {path.name}")
     actual = asset.get("digest")
     if actual is None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -162,7 +167,8 @@ def verify_asset(repo, asset, path, expected_digest):
                                 f"repos/{repo}/releases/assets/{asset['id']}"), stdout=destination,
                                check=True, timeout=180)
             actual = f"sha256:{digest(downloaded)}"
-    require(actual == f"sha256:{expected_digest}", f"Remote asset checksum mismatch: {path.name}")
+    if actual != f"sha256:{expected_digest}":
+        raise AssetMismatch(f"Remote asset checksum mismatch: {path.name}")
 
 
 def publish(directory, notes=None):
@@ -186,33 +192,44 @@ def publish(directory, notes=None):
     require((directory / CHECKSUMS).read_text() == checksum_contents(directory), "Staged checksum file differs")
     paths = sorted(directory.iterdir(), key=lambda path: (path.name in {MANIFEST, CHECKSUMS}, path.name))
     expected = {path.name: digest(path) for path in paths}
+    marker = f"<!-- debian-release-source: {identity['source_commit']} -->"
     entry = release(repo, tag)
     if entry is None:
-        release_notes = ["--notes-file", str(notes)] if notes else ["--notes", "Debian Bookworm and Trixie packages for amd64, arm64 and armhf."]
+        release_notes = notes.read_text() if notes else "Debian Bookworm and Trixie packages for amd64, arm64 and armhf."
         run("gh", "release", "create", tag, "--repo", repo, "--verify-tag", "--draft",
-            "--title", tag, *release_notes)
+            "--title", tag, "--notes", f"{release_notes.rstrip()}\n\n{marker}\n")
         entry = release(repo, tag)
     require(entry and not entry["prerelease"], f"Invalid release for {tag}")
+    owned_draft = entry["draft"] and marker in (entry.get("body") or "").splitlines()
     current = assets(repo, entry["id"])
     require(current.keys() <= expected.keys(), "Unexpected existing release assets")
     for path in paths:
         asset = current.get(path.name)
-        if asset and entry["draft"] and asset["state"] == "starter" and asset["size"] == 0:
+        if asset:
+            starter = asset["state"] == "starter" and asset["size"] == 0
+            if not starter:
+                try:
+                    verify_asset(repo, asset, path, expected[path.name])
+                except AssetMismatch:
+                    if not owned_draft:
+                        raise
+                else:
+                    continue
+            require(owned_draft, f"Refusing to replace an asset outside the build's draft: {path.name}")
+            # Build information can differ across complete CI reruns of the same tag.
             run("gh", "api", "--method", "DELETE", f"repos/{repo}/releases/assets/{asset['id']}")
-            asset = None
-        if asset is None:
-            require(entry["draft"], f"Published release is missing {path.name}")
-            try:
-                run("gh", "release", "upload", tag, str(path), "--repo", repo)
-            except ValueError:
-                # The server can accept the upload even if the client loses the response.
-                current = assets(repo, entry["id"])
-                if path.name not in current:
-                    raise
-            else:
-                current = assets(repo, entry["id"])
-            asset = current.get(path.name)
-            require(asset, f"Asset name changed during upload: {path.name}")
+        require(entry["draft"], f"Published release is missing {path.name}")
+        try:
+            run("gh", "release", "upload", tag, str(path), "--repo", repo)
+        except ValueError:
+            # The server can accept the upload even if the client loses the response.
+            current = assets(repo, entry["id"])
+            if path.name not in current:
+                raise
+        else:
+            current = assets(repo, entry["id"])
+        asset = current.get(path.name)
+        require(asset, f"Asset name changed during upload: {path.name}")
         verify_asset(repo, asset, path, expected[path.name])
     require(current.keys() == expected.keys(), "Verified assets do not match the staged release")
     if entry["draft"]:
